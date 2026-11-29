@@ -1,0 +1,16 @@
+[package]
+name = "daimon-a2a"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "A2A v1 task lifecycle for daimon coordination, with the return-leg and delivery extensions, as one pure state machine."
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

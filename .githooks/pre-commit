@@ -1,0 +1,8 @@
+#!/bin/sh
+# Pre-commit hook for daimon app workspaces.
+# Enable once per clone: git config core.hooksPath .githooks
+# (and make this file executable: chmod +x .githooks/pre-commit)
+set -eu
+
+cargo run --quiet -p xtask -- secrets
+cargo run --quiet -p xtask -- layers
