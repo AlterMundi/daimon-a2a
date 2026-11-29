@@ -17,6 +17,8 @@
 //! The crate is pure: no IO, no clock, no storage. Gateway appends [`Event`]s
 //! to its log and folds them with [`Coordination::apply`].
 
+pub mod projection;
+
 use serde::{Deserialize, Serialize};
 
 /// A2A specification version this crate follows.
