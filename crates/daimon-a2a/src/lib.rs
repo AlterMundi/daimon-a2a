@@ -7,6 +7,11 @@
 //!   An uncertain delivery is never retried automatically.
 //! - [`Return`]: whether the terminal outcome (result, failure, refusal or
 //!   cancellation) came back to the caller and was incorporated.
+//! - [`Hold`]: whether Gateway is keeping the request back until a start
+//!   condition is met (a time, another request finishing, capacity at the
+//!   destination, a probe). A held request has not been handed to anyone; it
+//!   is released once, expires, or is canceled, and each of those returns to
+//!   the caller like any other outcome.
 //!
 //! A request is closed only when its task is terminal **and** the caller has
 //! incorporated the outcome. Every other reachable state names at least one
@@ -111,6 +116,29 @@ pub enum Return {
     Incorporated,
 }
 
+/// Whether Gateway is keeping the request back until its start condition is met.
+///
+/// The condition itself (a time, another request, capacity, a probe) lives in
+/// Gateway's store; the lifecycle only needs to know that one is pending.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Hold {
+    /// Never held: dispatched as soon as the destination's queue allows.
+    #[default]
+    None,
+    /// Waiting for its start condition. Nothing has been handed off.
+    Held,
+    /// The condition was met and the hold was released, exactly once.
+    Released,
+}
+
+impl Hold {
+    /// True when the request was never held (the serialized default).
+    pub fn is_none(&self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
 /// Why a task failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -125,6 +153,8 @@ pub enum FailureReason {
     Timeout,
     /// The harness crashed or lost the native session.
     Harness,
+    /// A held request's start condition was not met before its expiry.
+    Expired,
 }
 
 /// Why a task was rejected.
@@ -149,6 +179,14 @@ pub enum RejectionReason {
 pub enum Event {
     /// Gateway refused the request at admission.
     Refused(RejectionReason),
+    /// Gateway keeps the request back until a start condition is met. Also
+    /// used when a hand-off is proven not to have arrived for lack of capacity
+    /// (for example a provider quota): the request waits instead of failing.
+    Held,
+    /// The start condition was met; the request joins the destination's queue.
+    HoldReleased,
+    /// The hold expired before its condition was met.
+    HoldExpired,
     /// The hand-off happened without proof of arrival.
     DeliveryUncertain,
     /// The hand-off is proven not to have arrived.
@@ -185,8 +223,11 @@ pub enum Event {
 
 impl Event {
     /// Every event, with one representative reason, for exhaustive checks.
-    pub const ALL: [Event; 17] = [
+    pub const ALL: [Event; 20] = [
         Self::Refused(RejectionReason::Limit),
+        Self::Held,
+        Self::HoldReleased,
+        Self::HoldExpired,
         Self::DeliveryUncertain,
         Self::DeliveryKnownUnsent,
         Self::DeliveryConfirmed,
@@ -212,6 +253,8 @@ impl Event {
 pub enum Action {
     /// Wait for the destination; nothing is wrong.
     Wait,
+    /// Release a held request now, without waiting for its condition.
+    ReleaseHold,
     /// Inspect an uncertain hand-off. Never resend it blindly.
     InspectDelivery,
     /// Re-queue a request proven not to have arrived, after fixing the cause.
@@ -261,6 +304,9 @@ pub struct Coordination {
     pub rejection: Option<RejectionReason>,
     /// The caller asked to cancel.
     pub cancel_requested: bool,
+    /// Start condition pending or released. Omitted when never held.
+    #[serde(default, skip_serializing_if = "Hold::is_none")]
+    pub hold: Hold,
 }
 
 impl Default for Coordination {
@@ -279,6 +325,7 @@ impl Coordination {
             failure: None,
             rejection: None,
             cancel_requested: false,
+            hold: Hold::None,
         }
     }
 
@@ -303,7 +350,34 @@ impl Coordination {
         let illegal = Err(IllegalTransition { from: self, event });
         let mut next = self;
         let open = !self.state.is_terminal();
+        let held = self.hold == Hold::Held;
         match event {
+            Event::Held => {
+                // Only a request nobody has received can be held: fresh, or
+                // proven unsent. An uncertain hand-off is inspected first.
+                if self.state != S::Submitted
+                    || held
+                    || self.cancel_requested
+                    || !matches!(self.delivery, D::Pending | D::KnownUnsent)
+                {
+                    return illegal;
+                }
+                next.hold = Hold::Held;
+                next.delivery = D::Pending;
+            }
+            Event::HoldReleased => {
+                if !open || !held || self.cancel_requested {
+                    return illegal;
+                }
+                next.hold = Hold::Released;
+            }
+            Event::HoldExpired => {
+                if !open || !held {
+                    return illegal;
+                }
+                next.state = S::Failed;
+                next.failure = Some(FailureReason::Expired);
+            }
             Event::Refused(reason) => {
                 if self.state != S::Submitted || self.delivery != D::Pending {
                     return illegal;
@@ -312,20 +386,22 @@ impl Coordination {
                 next.rejection = Some(reason);
             }
             Event::DeliveryUncertain => {
-                if !open || self.delivery != D::Pending {
+                if !open || held || self.delivery != D::Pending {
                     return illegal;
                 }
                 next.delivery = D::Uncertain;
             }
             Event::DeliveryKnownUnsent => {
-                if self.state != S::Submitted || !matches!(self.delivery, D::Pending | D::Uncertain)
+                if self.state != S::Submitted
+                    || held
+                    || !matches!(self.delivery, D::Pending | D::Uncertain)
                 {
                     return illegal;
                 }
                 next.delivery = D::KnownUnsent;
             }
             Event::DeliveryConfirmed => {
-                if !matches!(self.delivery, D::Pending | D::Uncertain) {
+                if held || !matches!(self.delivery, D::Pending | D::Uncertain) {
                     return illegal;
                 }
                 next.delivery = D::Confirmed;
@@ -339,6 +415,7 @@ impl Coordination {
             Event::Started => {
                 // Starting proves arrival, even if the acknowledgment was lost.
                 if self.state != S::Submitted
+                    || held
                     || self.cancel_requested
                     || self.delivery == D::KnownUnsent
                 {
@@ -370,7 +447,9 @@ impl Coordination {
                 next.state = S::Completed;
             }
             Event::Failed(reason) => {
-                if !open {
+                // A held request has not run, so it cannot fail at running;
+                // expiry has its own event.
+                if !open || held || reason == FailureReason::Expired {
                     return illegal;
                 }
                 next.state = S::Failed;
@@ -429,6 +508,14 @@ impl Coordination {
             }
             return actions;
         }
+        if self.hold == Hold::Held {
+            actions.push(Action::Wait);
+            if !self.cancel_requested {
+                actions.push(Action::ReleaseHold);
+                actions.push(Action::Cancel);
+            }
+            return actions;
+        }
         match self.delivery {
             Delivery::Uncertain => actions.push(Action::InspectDelivery),
             Delivery::KnownUnsent => actions.push(Action::RecoverUnsent),
@@ -471,6 +558,18 @@ impl Coordination {
         }
         if self.state == S::Canceled && !self.cancel_requested {
             return Err("cancellation needs a request");
+        }
+        if self.hold == Hold::Held
+            && (self.delivery != Delivery::Pending
+                || matches!(
+                    self.state,
+                    S::Working | S::InputRequired | S::AuthRequired | S::Completed
+                ))
+        {
+            return Err("a held request has not been handed to anyone");
+        }
+        if (self.failure == Some(FailureReason::Expired)) && self.hold != Hold::Held {
+            return Err("only a held request can expire");
         }
         if !self.is_closed() && self.actions().is_empty() {
             return Err("an open request must offer an action");
@@ -606,6 +705,106 @@ mod tests {
         assert_eq!(state.state, TaskState::Rejected);
         assert!(state.apply(Event::Started).is_err());
         assert!(state.apply(Event::OutcomeRetained).is_ok());
+    }
+
+    #[test]
+    fn a_held_request_waits_then_runs_like_any_other() {
+        let held = Coordination::replay(&[Event::Held]).unwrap();
+        assert_eq!(held.hold, Hold::Held);
+        assert_eq!(
+            held.actions(),
+            vec![Action::Wait, Action::ReleaseHold, Action::Cancel]
+        );
+        // Nothing can be handed off or started while the hold stands.
+        for event in [
+            Event::DeliveryUncertain,
+            Event::DeliveryKnownUnsent,
+            Event::DeliveryConfirmed,
+            Event::Started,
+            Event::Failed(FailureReason::Quota),
+        ] {
+            assert!(held.apply(event).is_err(), "{event:?} passed a hold");
+        }
+        let done = held
+            .apply(Event::HoldReleased)
+            .and_then(|s| s.apply(Event::DeliveryConfirmed))
+            .and_then(|s| s.apply(Event::Started))
+            .and_then(|s| s.apply(Event::Completed))
+            .unwrap();
+        assert_eq!(done.state, TaskState::Completed);
+        assert_eq!(done.hold, Hold::Released);
+    }
+
+    #[test]
+    fn a_hold_is_released_at_most_once() {
+        let released = Coordination::replay(&[Event::Held, Event::HoldReleased]).unwrap();
+        assert!(released.apply(Event::HoldReleased).is_err());
+        assert!(released.apply(Event::HoldExpired).is_err());
+        assert!(!released.actions().contains(&Action::ReleaseHold));
+    }
+
+    #[test]
+    fn an_expired_hold_returns_to_the_caller_as_a_failure() {
+        let expired = Coordination::replay(&[Event::Held, Event::HoldExpired]).unwrap();
+        assert_eq!(expired.state, TaskState::Failed);
+        assert_eq!(expired.failure, Some(FailureReason::Expired));
+        assert!(expired.apply(Event::HoldReleased).is_err());
+        let closed = expired
+            .apply(Event::OutcomeRetained)
+            .and_then(|s| s.apply(Event::OutcomeDelivered))
+            .and_then(|s| s.apply(Event::OutcomeIncorporated))
+            .unwrap();
+        assert!(closed.is_closed());
+        // Expiry only exists for holds.
+        assert!(Coordination::admitted()
+            .apply(Event::Failed(FailureReason::Expired))
+            .is_err());
+        assert!(Coordination::admitted().apply(Event::HoldExpired).is_err());
+    }
+
+    #[test]
+    fn a_held_request_can_be_canceled_without_its_destination() {
+        let canceled =
+            Coordination::replay(&[Event::Held, Event::CancelRequested, Event::Canceled]).unwrap();
+        assert_eq!(canceled.state, TaskState::Canceled);
+        let waiting = Coordination::replay(&[Event::Held, Event::CancelRequested]).unwrap();
+        assert!(waiting.apply(Event::HoldReleased).is_err());
+        assert_eq!(waiting.actions(), vec![Action::Wait]);
+    }
+
+    #[test]
+    fn a_proven_unsent_request_can_wait_for_capacity_instead_of_failing() {
+        let unsent =
+            Coordination::replay(&[Event::DeliveryUncertain, Event::DeliveryKnownUnsent]).unwrap();
+        let held = unsent.apply(Event::Held).unwrap();
+        assert_eq!(held.delivery, Delivery::Pending);
+        assert_eq!(held.hold, Hold::Held);
+        // An unproven hand-off is inspected first; work already started is not held.
+        let uncertain = Coordination::replay(&[Event::DeliveryUncertain]).unwrap();
+        assert!(uncertain.apply(Event::Held).is_err());
+        let working = Coordination::replay(&[Event::DeliveryConfirmed, Event::Started]).unwrap();
+        assert!(working.apply(Event::Held).is_err());
+        // The same request can wait again after a release that found no capacity.
+        let again = held
+            .apply(Event::HoldReleased)
+            .and_then(|s| s.apply(Event::DeliveryKnownUnsent))
+            .and_then(|s| s.apply(Event::Held))
+            .unwrap();
+        assert_eq!(again.hold, Hold::Held);
+    }
+
+    #[test]
+    fn a_request_that_was_never_held_serializes_as_before() {
+        let json = serde_json::to_string(&Coordination::admitted()).unwrap();
+        assert!(!json.contains("hold"), "{json}");
+        let old: Coordination = serde_json::from_str(&json).unwrap();
+        assert_eq!(old.hold, Hold::None);
+        let held = serde_json::to_string(&Coordination::replay(&[Event::Held]).unwrap()).unwrap();
+        assert!(held.contains(r#""hold":"held""#), "{held}");
+        assert_eq!(
+            serde_json::to_string(&Event::HoldExpired).unwrap(),
+            r#"{"event":"hold_expired"}"#
+        );
     }
 
     #[test]

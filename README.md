@@ -11,6 +11,12 @@ what A2A leaves open:
   hand-off is inspected, never resent.
 - **Return**: none, retained, delivered, incorporated. Failures, refusals and
   cancellations return to the caller exactly like results.
+- **Hold**: none, held, released. A request can wait for a start condition
+  (a time, another request finishing, capacity at the destination, a probe).
+  While held nothing is handed off; it is released at most once, and an
+  expired or canceled hold returns to the caller like any other outcome. A
+  hand-off proven not to have arrived for lack of capacity can go back to
+  held instead of failing.
 
 A request is closed only when its task is terminal and the caller has
 incorporated the outcome. The crate is one pure reducer (`Coordination::apply`)

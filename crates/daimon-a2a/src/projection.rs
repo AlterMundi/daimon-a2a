@@ -6,7 +6,7 @@
 //! actually got there, and how far the evidence goes: the platform accepting
 //! it is not the same as the human seeing it.
 
-use crate::{Coordination, Delivery, Event, Return, TaskState};
+use crate::{Coordination, Delivery, Event, Hold, Return, TaskState};
 use serde::{Deserialize, Serialize};
 
 /// Where a human can see something.
@@ -145,6 +145,9 @@ pub fn visibility(event: Event, after: &Coordination) -> (Visibility, Audience) 
         Event::DeliveryUncertain | Event::DeliveryKnownUnsent => (V::Alert, A::Caller),
         Event::DeliveryRecovered => (V::UpdateCard, A::Caller),
         Event::Refused(_) => (V::Alert, A::Caller),
+        // The destination has received nothing yet, but its topic shows what is coming.
+        Event::Held | Event::HoldReleased => (V::UpdateCard, A::Both),
+        Event::HoldExpired => (V::Alert, A::Caller),
         Event::Failed(_) | Event::Declined => (V::Alert, A::Both),
         Event::Completed | Event::Canceled => (V::UpdateCard, A::Both),
         Event::OutcomeRetained => (V::Silent, A::Caller),
@@ -163,6 +166,7 @@ pub fn label(state: &Coordination) -> &'static str {
         (s, _, Return::Delivered) if s.is_terminal() => "answer received, not yet used",
         (s, _, Return::Retained) if s.is_terminal() => "answer held, not delivered",
         (s, _, Return::None) if s.is_terminal() => "finished, answer missing",
+        (TaskState::Submitted, _, _) if state.hold == Hold::Held => "waiting for its start condition",
         (TaskState::Submitted, Delivery::Uncertain, _) => "hand-off uncertain",
         (TaskState::Submitted, Delivery::KnownUnsent, _) => "never arrived",
         (TaskState::Submitted, Delivery::Pending, _) => "sending",
