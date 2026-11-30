@@ -5,10 +5,8 @@
 all-features = true
 
 [advisories]
-vulnerability = "deny"
-unsound = "deny"
+unsound = "all"
 yanked = "deny"
-notice = "warn"
 ignore = []
 
 [licenses]
