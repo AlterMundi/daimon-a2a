@@ -166,7 +166,9 @@ pub fn label(state: &Coordination) -> &'static str {
         (s, _, Return::Delivered) if s.is_terminal() => "answer received, not yet used",
         (s, _, Return::Retained) if s.is_terminal() => "answer held, not delivered",
         (s, _, Return::None) if s.is_terminal() => "finished, answer missing",
-        (TaskState::Submitted, _, _) if state.hold == Hold::Held => "waiting for its start condition",
+        (TaskState::Submitted, _, _) if state.hold == Hold::Held => {
+            "waiting for its start condition"
+        }
         (TaskState::Submitted, Delivery::Uncertain, _) => "hand-off uncertain",
         (TaskState::Submitted, Delivery::KnownUnsent, _) => "never arrived",
         (TaskState::Submitted, Delivery::Pending, _) => "sending",
